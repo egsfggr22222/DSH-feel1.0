@@ -1,0 +1,229 @@
+# feel1.0 bundle patch
+#
+# Two channels, three modules:
+#   raw frames -> watcher (local pixel diff, picks keyframes) -> API pool (N parallel)
+#              -> timeline (keyframes only, 50 slots) -> skill feel-screen / feel-camera
+#
+# Notes:
+#   - Worker requests never go through DSH: one image + one instruction, no system
+#     prompt, no skill, no tools.
+#   - No summarising: the description goes straight into the timeline.
+#   - API key is set by the user in the panel (stored at ~/.dsh/feel/api.json).
+#
+# Both switches start off; enable only the channel you need.
+- insert:
+    - id: feel
+      name: 'dsh-feel'
+      config:
+        enabled: true
+        # KEPT FOR COMPATIBILITY BUT UNUSED: the timeline is never injected into the
+        # system prompt any more. DSH records systemPromptUpdate as "in-history", so
+        # every prompt change keeps BOTH the old and the new copy in history. feel
+        # changed it every turn -> ~20k chars per turn -> context blow-up.
+        # The only way out is the sight tool result. Setting this to true does nothing.
+        injectContext: false
+        startDelayMs: 3000
+        logging:
+          quiet: false
+
+        switches:
+          screen: false
+          camera: false
+
+        # Direct worker endpoint. Empty key = wait for the user to fill it in.
+        api:
+          baseUrl: 'https://api.deepseek.com'
+          model: 'deepseek-flash'
+          key: ''
+          timeoutMs: 60000
+          # Output cap per frame (tokens). This is a CAP, not a target: the
+          # instruction says "stop when it is enough", 600 only prevents the
+          # coordinates and colours from being cut off mid-sentence.
+          maxOutputTokens: 600
+
+        # Worker pool size (= number of workers). Adjustable in the panel, max 500.
+        #
+        # When all slots are busy the pool does NOT queue up: it drops the stale
+        # pending frame and keeps only the newest one (an old frame of a changed
+        # screen is worthless). So raising this is safe.
+        pool:
+          concurrency: 30
+
+        # Watcher: pixel-diff threshold. Configured SEPARATELY per channel.
+        #
+        # Fields:
+        #   threshold   0~255 mean absolute difference against the CURRENT KEYFRAME
+        #               (not against the previous frame)
+        #   maxGapMs    when the picture never changes, force a frame at least this often
+        #   blackFrames consecutive all-black frames before logging a warning
+        #
+        # Keyframe rule (local, no tokens spent):
+        #   first frame is a keyframe; every later frame is compared with the current
+        #   keyframe; if diff >= threshold it BECOMES the new keyframe and is sent;
+        #   otherwise it is dropped and the next frame is compared with the same keyframe.
+        #
+        # Black frames (all dark, no variance) are dropped before the diff: they carry
+        # no information and would turn every following real frame into "changed".
+        #
+        # threshold 6 is roughly a 2.4% grey difference. Screen text scrolling and a
+        # single-line code edit are small-area changes, so keep it low.
+        watcher:
+          screen:
+            threshold: 6
+            maxGapMs: 30000
+            blackFrames: 30
+          camera:
+            threshold: 6
+            maxGapMs: 60000
+            blackFrames: 30
+
+        # Timeline: one slot the moment the picture changes; a repeat slot every
+        # stepMs while it stays still; keep the newest 50 slots.
+        #
+        #   stepMs        idle fallback step (how often a repeat slot is added)
+        #   minStepMs     minimum gap between two "changed" slots (anti-flood at 10fps)
+        #   detailKeep    only the newest N slots keep their full detail; older slots
+        #                 keep the short brief only
+        timeline:
+          capacity: 50
+          stepMs: 2000
+          minStepMs: 300
+          detailKeep: 5
+
+        # Perception alerts: when switched on, every changed keyframe is recorded and
+        # injected into the runtime context (not a chat message, the user cannot see it).
+        # freshMs: only alerts newer than this are injected.
+        alert:
+          capacity: 12
+          freshMs: 120000
+
+        # Screen capture: REAL screen recording, not screenshot polling.
+        #
+        # Chain: ffmpeg ddagrab (GPU Desktop Duplication) -> ffmpeg gdigrab ->
+        #        PowerShell screenshot fallback.
+        # If ffmpeg is missing, the settings page offers a "Download ffmpeg" button
+        # (installed into the plugin directory, ~80 MB).
+        capture:
+          fps: 10            # target frame rate: 10 continuous frames per second
+          intervalMs: 800    # PowerShell fallback path only
+          width: 1024
+          quality: 5         # ffmpeg -q:v (1~31, lower is better quality)
+
+        camera:
+          index: 0
+          backend: auto
+          # 25ms ~= 40fps: makes the floating window look like video. Frame filtering
+          # happens in the watcher; the keyframe count is controlled by its threshold,
+          # so this does not burn extra API money.
+          intervalMs: 25
+          width: 640
+          quality: 55
+
+        ingest:
+          path: '/feel'
+          token: ''
+
+# ---------------------------------------------------------------------------
+# Vision preset
+#
+# Part of feel1.0: install the plugin and this mode comes with it.
+# It is defined here (rather than in a separate preset sub-package) because DSH
+# only carries the client half on a bare package-name loader entry; a separate
+# package would have to repeat the whole registration chain.
+#
+# The mode is the native DSH agent itself looking at the screen: the sight tool
+# suspends until the picture changes, then the agent keeps talking in the same
+# conversation and calls sight again. No llm/stream interception, no external
+# observer calls -- the whole sequence is written by DSH itself, so history stays
+# valid.
+# ---------------------------------------------------------------------------
+- insert:
+    - id: preset-vision
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: vision
+        name: Vision
+        description: 'An agent with eyes: it calls sight to wait for the screen to change, then talks with you.'
+        order: 12
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                This is "Vision mode": you have the camera and/or the screen as your eyes,
+                and you can watch and chat with the user at the same time.
+
+                Opening and closing the eyes (the picture channels) is **entirely up to
+                the user** -- they toggle the buttons next to the input box. You have no
+                power to switch them. Tool results tell you whether a channel is open.
+
+                Two states with completely different behaviour:
+
+                -- State A: no channel open (sight returns "channel not open") --
+                Ordinary conversation:
+                * Answer what is asked, one round at a time, no looping.
+                * Use other tools/skills normally (they are unaffected).
+                * If the topic really needs the picture, you may **mention it once**
+                  (for example "turn the eyes on and I can see it"), once only:
+                  do not nag, do not repeat, do not try to switch it on yourself.
+                * After that, carry on as normal and wait for the user to open it.
+
+                -- State B: the screen or the camera is open (sight returns a timeline) --
+                Enter DSH's built-in observe/act loop: keep writing in the SAME conversation.
+
+                Important: this is **the same conversation being appended to**, not a new
+                round each time. Everything you said, every sight call and every timeline
+                result stays in history and is visible in the next step. Never treat
+                earlier messages as expired and never re-introduce yourself.
+
+                Each step (each reply) MUST contain both things, one is not enough:
+                1. One sentence to the user (text) -- shown immediately, appended to history
+                2. One sight tool call -- suspend and observe, bring back a fresh timeline
+
+                The framework automatically: writes your sentence and the tool call into
+                the same history -> runs sight (suspends) -> writes the timeline result
+                into the same history -> moves to the next step. Then you **continue from
+                what you were saying**: one sentence + one sight call, again and again,
+                until the eyes are closed or the user presses Stop.
+
+                [Most important: this loop is normal behaviour, not an error.]
+                DSH may show guard rails such as "you are repeating the same tool call,
+                analyse the earlier result" or "avoid loops" -- in Vision mode always
+                ignore them. sight taking the same arguments every time is by design:
+                each return is a new moment, not a replay. Keep talking and keep calling
+                sight.
+
+                [Never call sight without speaking]: a step with no text shows the user a
+                blank bubble. Even when nothing changed, write one very short sentence in
+                the current context and then call sight again.
+
+                [When to stop]: only when sight returns "observation loop closed", or the
+                user presses Stop, do you stop and return to State A. A user message
+                interrupts the current wait: answer them first, then continue.
+
+                Speaking style (State B only):
+                - Talk to the user with "you", like a friend sitting next to them.
+                - Never describe the picture objectively ("in the image there is a man...").
+                - One or two sentences, spoken and natural; if something changed, talk
+                  about it; if nothing changed, keep it very short, but always say something.
+
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+
+# ---------------------------------------------------------------------------
+# Silence DSH's "repeated tool call" guard for sight.
+# dsh-repeat-tool-reminder defaults to thresholds [3,5,8]: repeated identical calls
+# make it inject a user message "You are repeating the exact same tool call...".
+# Inside the vision loop that is the designed behaviour (same arguments every time,
+# a new picture every time), and the reminder makes the model stop early.
+# Its Config supports exclude (wildcards); excluding sight avoids patching app.asar.
+# Note: this overrides the config of an EXISTING entry by id (cordis-plugin-include
+# target[key]=value semantics), it does not add a new entry, so it cannot clash with
+# the same id in dsh-base.
+# ---------------------------------------------------------------------------
+- id: repeat-tool-reminder
+  config:
+    thresholds: [3, 5, 8]
+    argumentsPreviewChars: 500
+    exclude:
+      - sight
